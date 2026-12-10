@@ -181,8 +181,21 @@ export async function countEngagementGenerationsSince(companyId: string, since: 
   });
 }
 
-/** Account-wide — the one limit dimension that isn't per-business. */
+/**
+ * Account-wide — the one limit dimension that isn't per-business. Counts
+ * only ACTIVE (non-archived) businesses: archiving a business frees its
+ * plan slot immediately (the customer keeps its history but it no longer
+ * counts toward the limit), so an account doesn't have to permanently
+ * delete a business just to make room for a new one. See
+ * lib/business.ts's canRestoreBusiness for the matching check that stops
+ * a restore from silently pushing the account back over this same limit.
+ */
 export async function countBusinesses(accountId: string): Promise<number> {
+  return prisma.company.count({ where: { accountId, archivedAt: null } });
+}
+
+/** Account-wide total including archived businesses — used only by the last-business-protection check in lib/business.ts's canDeleteBusiness, never for plan-limit enforcement (see countBusinesses above for that). */
+export async function countAllBusinesses(accountId: string): Promise<number> {
   return prisma.company.count({ where: { accountId } });
 }
 
@@ -263,6 +276,15 @@ export async function checkBusinessCreationAllowed(accountId: string): Promise<E
  * lib/dailyScan.ts's own doc comment for why that boundary matters.
  */
 export async function isCompanyEligibleForScanning(companyId: string): Promise<boolean> {
+  // Archived businesses must never run a scan or spend provider/AI budget
+  // — checked first, before even looking at entitlements, so this is true
+  // regardless of plan/trial state. lib/dailyScan.ts's own candidate query
+  // already excludes archived companies' campaigns at the source (so this
+  // never actually gets called for one via the daily cron); this is the
+  // defense-in-depth copy of that same rule for any other caller.
+  const company = await prisma.company.findUnique({ where: { id: companyId }, select: { archivedAt: true } });
+  if (!company || company.archivedAt) return false;
+
   const entitlements = await getCompanyEntitlements(companyId);
   if (!entitlements.isEntitled) return false;
   const used = await countAiAnalysesSince(companyId, entitlements.periodStart);

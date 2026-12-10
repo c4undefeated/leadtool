@@ -21,6 +21,7 @@
     "test:x-phrase-length-mix": "tsx scripts/testXPhraseLengthMix.ts",
     "test:daily-scan": "tsx scripts/testDailyScan.ts",
     "test:billing": "tsx scripts/testBilling.ts",
+    "test:business-management": "tsx scripts/testBusinessManagement.ts",
     "test:admin": "tsx scripts/testAdmin.ts",
     "smoke": "node scripts/smoke.mjs"
   },
