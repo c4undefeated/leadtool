@@ -97,6 +97,22 @@ model Company {
   offer     Offer?
   campaigns Campaign[]
   createdAt DateTime   @default(now())
+
+  // Soft-delete / pause for the business lifecycle (COO Engineering
+  // Assignment 001: Business / Workspace Management). Null = active and
+  // usable. Non-null = archived: excluded from the Business Switcher and
+  // from scheduled/manual scanning (lib/dailyScan.ts, lib/billing/
+  // entitlements.ts's isCompanyEligibleForScanning, lib/actions/
+  // conversations.ts's runScanAction), so an archived business can never
+  // run a scan or spend provider/AI budget — but every historical row
+  // underneath it (Campaign, Conversation, Opportunity, ScanRun, etc.) is
+  // left completely untouched, so restoring (clearing this back to null)
+  // brings the business back exactly as it was, nothing recreated or
+  // duplicated. Archiving and restoring are both blocked by
+  // lib/business.ts's canArchiveBusiness/canRestoreBusiness whenever they'd
+  // leave an account with zero usable (non-archived) businesses, or push it
+  // over its plan's business limit — see lib/actions/business.ts.
+  archivedAt DateTime?
 }
 
 /// Idempotency ledger for inbound Stripe webhook deliveries — id is the

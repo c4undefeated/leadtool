@@ -101,9 +101,17 @@ export type ScanState =
  * doesn't own never burns part of their allowance.
  */
 export async function runScanAction(campaignId: string): Promise<ScanState> {
-  const { user } = await ownedCampaign(campaignId); // throws if this campaign isn't the caller's — checked before the beta allowance is ever touched
+  const { user, campaign } = await ownedCampaign(campaignId); // throws if this campaign isn't the caller's — checked before the beta allowance is ever touched
   if (!isAiConfigured()) {
     return { error: ANALYSIS_NOT_READY_MESSAGE };
+  }
+  // Defense-in-depth: a user's active companyId should never actually be
+  // an archived business (switchBusinessAction and archiveBusinessAction
+  // both prevent that), but an archived business must never run a scan or
+  // spend provider/AI budget under any circumstance, so this is checked
+  // directly rather than only relied on indirectly.
+  if (campaign.company.archivedAt) {
+    return { error: "This business is archived — restore it from Business Management to run scans." };
   }
 
   const settings = await getBetaSettings();

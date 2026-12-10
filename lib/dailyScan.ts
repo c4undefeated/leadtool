@@ -210,8 +210,13 @@ export async function runDailyScan(): Promise<DailyScanSummary> {
 
   // Manual-source campaigns have no adapter to run — never eligible for
   // the automated scan (unchanged from the prior cron route's own filter).
+  // company.archivedAt: null excludes every campaign belonging to an
+  // archived business — an archived business must never run a scheduled
+  // scan or spend provider/AI budget (Business/Workspace Management),
+  // enforced here at the source rather than only in the billing-gate check
+  // below, so an archived company's campaigns are never even fetched.
   const candidates = await prisma.campaign.findMany({
-    where: { status: "active", sourceType: { not: "manual" } },
+    where: { status: "active", sourceType: { not: "manual" }, company: { archivedAt: null } },
     select: { id: true, name: true, sourceType: true, lastScanAt: true, companyId: true },
   });
   console.log(`[DailyScan] active campaigns found: ${candidates.length}`);
