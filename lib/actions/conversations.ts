@@ -26,15 +26,29 @@ async function ownedCampaign(campaignId: string) {
   return { user, campaign };
 }
 
-export async function importConversationAction(
-  _prev: ImportFormState,
-  formData: FormData
+export type ImportConversationInput = {
+  originalText: string;
+  url: string;
+  title: string;
+  community: string;
+};
+
+/**
+ * The real import logic, with ownership resolved by a caller-supplied
+ * userId rather than requireUser()'s cookies() lookup. Split out so it can
+ * be exercised directly against a real database by tests (requireUser()
+ * depends on next/headers' request-scoped cookie store, which doesn't
+ * exist outside an actual Next.js request — a plain script can never call
+ * importConversationAction() itself to verify this logic). Deliberately
+ * does not call revalidatePath(): that also requires request context, so
+ * the "use server" wrapper below does it after this resolves.
+ */
+export async function importConversationCore(
+  userId: string,
+  campaignId: string,
+  input: ImportConversationInput
 ): Promise<ImportFormState> {
-  const campaignId = String(formData.get("campaignId") || "");
-  const originalText = String(formData.get("originalText") || "").trim();
-  const url = String(formData.get("url") || "").trim();
-  const title = String(formData.get("title") || "").trim();
-  const community = String(formData.get("community") || "").trim();
+  const { originalText, url, title, community } = input;
 
   if (!originalText) return { error: "Paste the conversation text." };
   if (!url) return { error: "Add a link to the original conversation." };
@@ -42,7 +56,22 @@ export async function importConversationAction(
     return { error: ANALYSIS_NOT_READY_MESSAGE };
   }
 
-  const { campaign } = await ownedCampaign(campaignId);
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) throw new Error("Campaign not found.");
+  const campaign = await prisma.campaign.findFirst({
+    where: { id: campaignId, companyId: user.companyId ?? "__none__" },
+    include: { company: { include: { offer: true } } },
+  });
+  if (!campaign) throw new Error("Campaign not found.");
+
+  // Same protection runScanAction below already applies: an archived
+  // business must never trigger AI analysis or spend Gemini budget, manual
+  // import included — this is a second, independent entry point into
+  // runAnalysisForConversation, so it needs the exact same guard, not just
+  // the one on the scan button.
+  if (campaign.company.archivedAt) {
+    return { error: "This business is archived — restore it from Business Management to import conversations." };
+  }
   if (!campaign.company.offer) return { error: "Finish onboarding before importing conversations." };
 
   const nc = normalizeManualSubmission({ originalText, url, title, community });
@@ -62,8 +91,6 @@ export async function importConversationAction(
 
   try {
     const opportunity = await runAnalysisForConversation(conversation.id, campaign.company.offer);
-    revalidatePath(`/campaigns/${campaignId}`);
-    revalidatePath("/opportunities");
     return opportunity
       ? { success: "Scout found a genuine opportunity — check the feed." }
       : { success: "Scout reviewed it and did not find genuine buying intent here. That's a valid, honest result." };
@@ -74,6 +101,27 @@ export async function importConversationAction(
     console.error(`[importConversationAction] analysis failed for conversation ${conversation.id}:`, err);
     return { error: "Analysis is temporarily unavailable — please try again shortly." };
   }
+}
+
+export async function importConversationAction(
+  _prev: ImportFormState,
+  formData: FormData
+): Promise<ImportFormState> {
+  const user = await requireUser();
+  const campaignId = String(formData.get("campaignId") || "");
+
+  const result = await importConversationCore(user.id, campaignId, {
+    originalText: String(formData.get("originalText") || "").trim(),
+    url: String(formData.get("url") || "").trim(),
+    title: String(formData.get("title") || "").trim(),
+    community: String(formData.get("community") || "").trim(),
+  });
+
+  if (result?.success) {
+    revalidatePath(`/campaigns/${campaignId}`);
+    revalidatePath("/opportunities");
+  }
+  return result;
 }
 
 export type ScanBreakdown = {

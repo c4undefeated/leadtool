@@ -22,6 +22,7 @@
     "test:daily-scan": "tsx scripts/testDailyScan.ts",
     "test:billing": "tsx scripts/testBilling.ts",
     "test:business-management": "tsx scripts/testBusinessManagement.ts",
+    "test:concurrency-and-archive-guard": "tsx scripts/testConcurrencyAndArchiveGuard.ts",
     "test:admin": "tsx scripts/testAdmin.ts",
     "smoke": "node scripts/smoke.mjs"
   },

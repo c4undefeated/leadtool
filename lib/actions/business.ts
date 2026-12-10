@@ -4,8 +4,14 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { requireUser } from "@/lib/auth";
-import { checkBusinessCreationAllowed, countBusinesses, countAllBusinesses, getAccountEntitlements } from "@/lib/billing/entitlements";
-import { canArchiveBusiness, canRestoreBusiness, canDeleteBusiness, pickReplacementCompanyId } from "@/lib/business";
+import { countAllBusinesses } from "@/lib/billing/entitlements";
+import {
+  canDeleteBusiness,
+  pickReplacementCompanyId,
+  archiveBusinessCore,
+  restoreBusinessCore,
+  createBusinessCore,
+} from "@/lib/business";
 
 export type BusinessActionState = { error?: string; success?: string } | undefined;
 
@@ -16,6 +22,17 @@ export type BusinessActionState = { error?: string; success?: string } | undefin
  * to collect its Offer profile — reused entirely unmodified, since that
  * action already keys off `user.companyId` (the active business) with no
  * awareness of accounts at all.
+ *
+ * The actual limit check and write happen in createBusinessCore
+ * (lib/business.ts), inside the same account-level lock archiving and
+ * restoring use — creating a business changes the active-business count
+ * against the exact same plan limit a concurrent restore could also be
+ * racing against, so it has to serialize through the same lock to be
+ * correct under concurrency. redirect() is deliberately called out here,
+ * AFTER that locked transaction has already committed — calling it from
+ * inside the transaction would make Next.js's thrown redirect control-flow
+ * signal look like a transaction failure and roll back the newly created
+ * business.
  */
 export async function createBusinessAction(_prev: BusinessActionState, formData: FormData): Promise<BusinessActionState> {
   const user = await requireUser();
@@ -24,16 +41,8 @@ export async function createBusinessAction(_prev: BusinessActionState, formData:
   const name = String(formData.get("name") || "").trim();
   if (!name) return { error: "Name your business." };
 
-  // Server-authoritative limit check — never trust a frontend "you can add
-  // another business" state. Re-verified here regardless of what the
-  // business-switcher UI already showed. countBusinesses only counts
-  // ACTIVE businesses (lib/billing/entitlements.ts), so an archived
-  // business never blocks creating a new one.
-  const entitlement = await checkBusinessCreationAllowed(user.accountId);
-  if (!entitlement.allowed) return { error: entitlement.reason };
-
-  const company = await prisma.company.create({ data: { name, accountId: user.accountId } });
-  await prisma.user.update({ where: { id: user.id }, data: { companyId: company.id } });
+  const result = await createBusinessCore(user.accountId, user.id, name);
+  if (result.error) return { error: result.error };
 
   redirect("/onboarding");
 }
@@ -102,16 +111,18 @@ export async function switchBusinessAction(formData: FormData): Promise<void> {
  * Archives a business: excludes it from the Business Switcher and from
  * all scanning (lib/dailyScan.ts, lib/billing/entitlements.ts's
  * isCompanyEligibleForScanning, lib/actions/conversations.ts's
- * runScanAction), while preserving every historical row underneath it
- * untouched. Blocked if this is the account's only active business
- * (canArchiveBusiness) — see lib/business.ts's doc comment on how that
- * single check is what makes "last business protection" hold for both
- * archiving and permanent deletion.
+ * runScanAction and importConversationAction), while preserving every
+ * historical row underneath it untouched. Blocked if this is the
+ * account's only active business — enforced inside archiveBusinessCore
+ * (lib/business.ts), under an account-level lock so a concurrent archive
+ * of a DIFFERENT business on the same account can't both pass a
+ * now-stale "more than one active business" check at once. See that
+ * file's doc comment on the locking strategy.
  *
  * Reassigns EVERY user on the account currently pointed at this business
  * (not just the caller — an account can have teammates) to the account's
- * oldest remaining active business, inside the same transaction as the
- * archive write, so no one is ever left with an archived business as
+ * oldest remaining active business, inside the same locked transaction as
+ * the archive write, so no one is ever left with an archived business as
  * their active workspace.
  */
 export async function archiveBusinessAction(_prev: BusinessActionState, formData: FormData): Promise<BusinessActionState> {
@@ -119,63 +130,33 @@ export async function archiveBusinessAction(_prev: BusinessActionState, formData
   const companyId = String(formData.get("companyId") || "");
   if (!user.accountId || !companyId) return { error: "Invalid request." };
 
-  const company = await prisma.company.findFirst({ where: { id: companyId, accountId: user.accountId } });
-  if (!company) return { error: "Business not found." };
-  if (company.archivedAt) return { error: "This business is already archived." };
-
-  const activeCount = await countBusinesses(user.accountId);
-  const check = canArchiveBusiness(activeCount);
-  if (!check.allowed) return { error: check.reason };
-
-  await prisma.$transaction(async (tx) => {
-    const siblings = await tx.company.findMany({
-      where: { accountId: user.accountId!, id: { not: companyId } },
-      orderBy: { createdAt: "asc" },
-      select: { id: true, archivedAt: true },
-    });
-    const replacementId = pickReplacementCompanyId(siblings, companyId);
-
-    await tx.company.update({ where: { id: companyId }, data: { archivedAt: new Date() } });
-
-    if (replacementId) {
-      await tx.user.updateMany({
-        where: { accountId: user.accountId!, companyId },
-        data: { companyId: replacementId },
-      });
-    }
-  });
-
-  revalidatePath("/", "layout");
-  revalidatePath("/settings/business");
-  return { success: `${company.name} archived. It no longer counts toward your plan's business limit.` };
+  const result = await archiveBusinessCore(user.accountId, companyId);
+  if (result.success) {
+    revalidatePath("/", "layout");
+    revalidatePath("/settings/business");
+  }
+  return result;
 }
 
 /**
  * Restores an archived business to active. Blocked if the account is
- * already at its plan's business limit (canRestoreBusiness) — restoring
- * re-occupies a slot exactly like creating a new business would, so it's
- * gated by the same limit, re-checked server-side.
+ * already at its plan's business limit — enforced inside
+ * restoreBusinessCore (lib/business.ts) under the same account-level lock
+ * archiveBusinessCore and createBusinessCore use, so a concurrent restore
+ * (or a restore racing a brand-new business being created) can't both read
+ * the same stale "under the limit" count and both commit.
  */
 export async function restoreBusinessAction(_prev: BusinessActionState, formData: FormData): Promise<BusinessActionState> {
   const user = await requireUser();
   const companyId = String(formData.get("companyId") || "");
   if (!user.accountId || !companyId) return { error: "Invalid request." };
 
-  const company = await prisma.company.findFirst({ where: { id: companyId, accountId: user.accountId } });
-  if (!company) return { error: "Business not found." };
-  if (!company.archivedAt) return { error: "This business isn't archived." };
-
-  const [activeCount, entitlements] = await Promise.all([
-    countBusinesses(user.accountId),
-    getAccountEntitlements(user.accountId),
-  ]);
-  const check = canRestoreBusiness(activeCount, entitlements.limits.maxBusinesses);
-  if (!check.allowed) return { error: check.reason };
-
-  await prisma.company.update({ where: { id: companyId }, data: { archivedAt: null } });
-  revalidatePath("/", "layout");
-  revalidatePath("/settings/business");
-  return { success: `${company.name} restored.` };
+  const result = await restoreBusinessCore(user.accountId, companyId);
+  if (result.success) {
+    revalidatePath("/", "layout");
+    revalidatePath("/settings/business");
+  }
+  return result;
 }
 
 /**
